@@ -1,0 +1,88 @@
+.access-map .leaflet-container {
+  font: inherit;
+  background: #e5ebee;
+}
+
+/* Crosshair while the user is picking a start/destination */
+.access-map[data-selecting] .leaflet-container {
+  cursor: crosshair;
+}
+
+/* Marker pins (Leaflet divIcons) */
+.am-pin-wrap {
+  background: none;
+  border: 0;
+}
+
+.am-pin {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 3px solid #fff;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  font-weight: 700;
+  font-size: 14px;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 0.35);
+}
+
+.am-pin::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -9px;
+  width: 12px;
+  height: 12px;
+  background: inherit;
+  border-right: 3px solid #fff;
+  border-bottom: 3px solid #fff;
+  transform: translateX(-50%) rotate(45deg);
+  z-index: -1;
+}
+
+.am-pin--start {
+  background: #0f766e;
+}
+
+.am-pin--end {
+  background: #be123c;
+}
+
+/* Path popups */
+.am-popup {
+  display: grid;
+  gap: 6px;
+  min-width: 190px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.am-popup p {
+  margin: 0 !important;
+}
+
+.am-popup__title {
+  font-weight: 600;
+}
+
+.am-popup__btn {
+  margin-top: 2px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 0;
+  background: #be123c;
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.am-popup__btn--reopen {
+  background: #0f766e;
+}
+
+.am-popup__btn:focus-visible {
+  outline: 2px solid #0f172a;
+  outline-offset: 2px;
+}
