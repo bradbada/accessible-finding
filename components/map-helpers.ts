@@ -1,4 +1,5 @@
 import * as turf from "@turf/turf";
+import { indexGraph } from "@/lib/graph";
 import type {
   CampusGraph,
   GraphEdge,
@@ -65,12 +66,12 @@ const ALT_STYLES = [
 
 export function routeStyle(key: RouteKey): RouteStyle {
   if (key === "recommended")
-    return { color: "#0d9488", weight: 7, label: "Recommended route" };
+    return { color: "#0d9488", weight: 5, label: "Recommended route" };
   if (key === "shortest")
-    return { color: "#4338ca", weight: 4, dashArray: "10 9", label: "Shortest route" };
+    return { color: "#4f46e5", weight: 3.5, dashArray: "9 7", label: "Shortest feasible route" };
   const i = Number(key.slice(4));
   const alt = ALT_STYLES[i % ALT_STYLES.length];
-  return { ...alt, weight: 4, label: `Alternative ${i + 1}` };
+  return { ...alt, weight: 3, label: `Alternative ${i + 1}` };
 }
 
 export interface RouteEntry {
@@ -136,16 +137,14 @@ export const NETWORK_COLOURS = {
 /* Graph helpers                                                       */
 /* ------------------------------------------------------------------ */
 
-/** Nodes that touch at least one open (non-blocked) edge. */
+/**
+ * Nodes in the largest walkable connected component. Snapping to nodes in the
+ * ~26 small isolated fragments would produce selections that can never route.
+ */
 export function eligibleNodes(graph: CampusGraph | null | undefined): GraphNode[] {
   if (!graph) return [];
-  const open = new Set<string>();
-  for (const e of graph.edges) {
-    if (e.blocked) continue;
-    open.add(e.from);
-    open.add(e.to);
-  }
-  return graph.nodes.filter((n) => open.has(n.id));
+  const { mainComponent } = indexGraph(graph);
+  return graph.nodes.filter((n) => mainComponent.has(n.id));
 }
 
 /** Nearest node to a point, or null if none is within `limit` metres. */

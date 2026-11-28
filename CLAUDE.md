@@ -180,9 +180,9 @@ nearestWalkableNode(index, lat, lon, { maxDistanceM = 75, mainComponentOnly = tr
 
 Current graph: 10,458 nodes, 23,900 directed edges, 1,007 slope-matched segments (7.8 km), 98% of walkable nodes in the largest component.
 
-### Demonstration pairs (preliminary, re-verify with `calculateRoutes`)
+### Demonstration pairs (verified with the production `calculateRoutes`)
 
-These come from a scratch validator, not the production engine. The validator excludes blocked edges and stairs. It builds candidates from the shortest-distance route plus routes with stronger slope weights, discards any longer than `shortest × (1 + maxDetourPercent/100)`, and picks the lowest cost under the user's preferences. Cost is `distance × (1 + s × (factor − 1))`; for unknown slopes it is `distance × (1 + 0.2s)` when `penalizeUnknown` is on, and `distance` otherwise. **Nothing is hardcoded.** "4/8" means distance on known factor-4 or factor-8 segments.
+These results come from the production `calculateRoutes` and are covered by tests on the real graph in `__tests__/routing.test.ts`, which assert the behaviour rather than fixed numbers. **Nothing is hardcoded.** "4/8" is `steepDistance`: distance on known factor-4 or factor-8 segments.
 
 Base preferences: `{ avoidStairs: true, preferPaved: false, penalizeUnknown: false, slopeSensitivity: 1, maxDetourPercent: 30 }`. Then vary `maxDetourPercent` to 10 and `slopeSensitivity` to 0.
 
@@ -190,9 +190,27 @@ Base preferences: `{ avoidStairs: true, preferPaved: false, penalizeUnknown: fal
 |---|---|---|---|---|---|
 | **1 (main)** | Djavad Mowafaghian Centre for Brain Health `n12674021417` [49.2644281, -123.2447449] → Swing Space Building `n1149427664` [49.2628941, -123.2542753] | 988 m · 4/8: 97 m (Stores Rd / Biological Sciences Rd; 71 m also UBC steep-flagged) · unknown 79% | 1,125 m (+13.8%) via University Blvd · 4/8: 0 m · unknown 89% | 989 m (≈ shortest) | shortest |
 | 2 | Frederic Wood Theatre `n677177245` [49.2678556, -123.2570651] → Millennial Time Machine `n5470278437` [49.2675927, -123.2546515] | 338 m · 4/8: 18 m (Mathematics Rd) · unknown 88% | 384 m (+13.8%) via Crescent Rd / Main Mall · 4/8: 0 m · unknown 98% | shortest | shortest |
-| 3 | Swing Space Building `n1149427664` → Tim Hortons `n7418077158` [49.2600816, -123.2483847] | 638 m · 4/8: 38 m · unknown 90% | 728 m (+14.1%) · 4/8: 0 m · unknown 93% | ≈ shortest | shortest |
+| 3 | Swing Space Building `n1149427664` → Tim Hortons `n7418077158` [49.2600816, -123.2483847] | 638 m · 4/8: 38 m · unknown 90% | 728 m (+14.1%) · 4/8: 0 m · unknown 93% | 701 m (+9.8%; 10 m at factor 4/8) | shortest |
 
-Pairs 1 and 2 keep the same recommendation with `penalizeUnknown: true`. Pair 3 does not. All routes are step-free.
+With `penalizeUnknown: true`, pairs 1 and 2 keep the alternative (pair 2 only narrowly: cost 485 vs 488); pair 3 falls back to a 639 m variant of the shortest route. For pair 3 at a 10% cap, a 701 m route (+9.8%, 10 m at factor 4/8) is recommended instead. All routes are step-free.
+
+### Routing engine notes (`lib/routing.ts`)
+
+- `calculateRoutes(graph, startId, endId, prefs): RoutingResult`. The graph's directed edges are used as-is, so a blocked direction stays blocked. Adjacency is cached per graph object, and `edge.blocked` is read at query time, so a blocked-path simulation can toggle it in place.
+- **Hard constraints** (never relaxed): `blocked`; and with `avoidStairs`, both `stairs` and `wheelchair === "no"` (`avoidStairs` stands in for the step-free profile). If nothing satisfies them, every field is null.
+- **Preference cost** (`weightedCost`, used for ranking):
+  - Known slope: `distance × (1 + s × (factor − 1))`.
+  - Unknown slope: `distance × (1 + 0.25 × s)` with `penalizeUnknown`, otherwise just `distance`.
+  - With `preferPaved`: ×1.3 on known non-paved surfaces and ×1.15 on unknown surfaces.
+  - `slopeSensitivity` is clamped to [0, 1].
+- **Selection:** candidates are found with several weight profiles but ranked only by the user's own cost, within `shortest × (1 + maxDetourPercent/100)`. `recommended` is the same object as `shortest` (`===`) unless another route is genuinely cheaper. `alternatives` holds up to 3 other routes within the budget, cheapest first, never repeating the other two.
+- **`RouteResult` stats:**
+  - `steepDistance` is distance on known factor ≥ 4; factor 2 is not called steep.
+  - `unknownSlopeDistance` is distance with no slope data.
+  - `pavedDistance` uses the paved set exported as `PAVED_SURFACES` from `lib/route-stats.ts`.
+  - `coordinates` holds one point per node, in `[lat, lon]`.
+- **For explanations:** `compareRoutes(shortest, recommended)` in `lib/route-stats.ts` returns `extraDistance`, `extraDistancePercent`, `steepDistanceAvoided`, `stairsAvoided`, `pavedDistanceGained`, the unknown-slope percentages, `moreUnknownSlope` and `costReductionPercent`. When `moreUnknownSlope` is true, the UI must say the route is not confirmed to be gentler.
+- **Speed:** 4–100 ms per call on the real graph. Tests: `npx vitest run`.
 
 > **Limitation. Show this in the UI and say it when presenting.** The personalized route avoids **known** high slope-cost segments, but it has **more distance with no slope data** (for example, 79% → 89% unknown). It is not guaranteed to be gentler, and nothing here certifies wheelchair accessibility. Say "avoids known steeper segments", not "gentler" or "accessible", and always show the share of unknown slope.
 
@@ -252,7 +270,7 @@ AccessPath is a hackathon prototype, not a certified accessibility navigation sy
 
 - Build incrementally and prioritize a working end-to-end application.
 - Do not block independent workstreams unnecessarily. Use temporary test fixtures where another developer's implementation is not ready, and remove temporary mock data from the final integrated application.
-- Avoid unnecessary dependencies. Do not change `package.json` or `pnpm-lock.yaml` without coordination. Known issue: `pnpm-lock.yaml` currently has empty specifiers, so `pnpm install --frozen-lockfile` fails. A plain `npm install` also fails with ERESOLVE on React 19 peer dependencies; `--legacy-peer-deps` works. Coordinate a single lockfile regeneration, together with the Leaflet dependencies.
+- **Package manager: npm** (`package-lock.json` is the only lockfile; `pnpm-lock.yaml` was removed). Install with `npm ci`; the committed `.npmrc` sets `legacy-peer-deps=true` because some boilerplate packages declare React 18 peer ranges. Map dependencies: `leaflet`, `react-leaflet`, `@turf/turf`, `@types/leaflet`. Avoid other dependency changes without coordination.
 - Do not perform unrelated refactoring. Keep components and algorithms modular.
 - Do not automatically commit, push or merge without developer approval.
 - Run relevant tests and verify the production build.

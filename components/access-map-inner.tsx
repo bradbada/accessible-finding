@@ -120,7 +120,8 @@ function FitController({ points, sig }: { points: [number, number][]; sig: strin
 
   useEffect(() => {
     if (!sig || latest.current.length < 2) return;
-    map.fitBounds(L.latLngBounds(latest.current), { padding: [56, 56], maxZoom: 18 });
+    // Extra left/bottom padding keeps routes clear of the legend overlay.
+    map.fitBounds(L.latLngBounds(latest.current), { paddingTopLeft: [232, 48], paddingBottomRight: [56, 48], maxZoom: 18 });
   }, [map, sig]);
 
   return null;
@@ -164,16 +165,23 @@ function NetworkLayer({
   slopeOverlay,
   blockMode,
   onEdgeBlock,
+  userClosed,
+  onUserClosedChange,
 }: {
   pairs: EdgePair[];
   slopeOverlay: boolean;
   blockMode: boolean;
   onEdgeBlock?: (edgeId: string, blocked: boolean) => void;
+  userClosed: Set<string>;
+  onUserClosedChange: (key: string, closed: boolean) => void;
 }) {
   const map = useMap();
   const showAll = slopeOverlay || blockMode;
-  // Closed paths are always shown: hiding them would hide why a route changed.
-  const visible = pairs.filter((p) => showAll || p.blocked);
+  // Paths the user closed are always shown: hiding them would hide why a route changed.
+  // Restrictions from the data (~830 private roads / roads with separately mapped
+  // sidewalks) are only drawn with the overlay; drawing them always made much of
+  // campus look "closed".
+  const visible = pairs.filter((p) => showAll || (p.blocked && userClosed.has(p.key)));
 
   return (
     <Pane name="network" style={{ zIndex: 410 }}>
@@ -197,6 +205,7 @@ function NetworkLayer({
                       className={cx("am-popup__btn", p.blocked && "am-popup__btn--reopen")}
                       onClick={() => {
                         p.edges.forEach((e) => onEdgeBlock(e.id, !p.blocked));
+                        onUserClosedChange(p.key, !p.blocked);
                         map.closePopup();
                       }}
                     >
@@ -243,7 +252,7 @@ function RouteLayer({
         positions={e.route.coordinates}
         pathOptions={{
           color: s.color,
-          weight: isActive ? s.weight + 2 : s.weight,
+          weight: isActive ? s.weight + 1 : s.weight,
           dashArray: s.dashArray,
           opacity: isActive ? 1 : 0.75,
           lineCap: "round",
@@ -265,7 +274,7 @@ function RouteLayer({
       positions={e.route.coordinates}
       pathOptions={{
         color: "#ffffff",
-        weight: routeStyle(e.key).weight + (isActive ? 7 : 4),
+        weight: routeStyle(e.key).weight + (isActive ? 4 : 3),
         opacity: 0.92,
         lineCap: "round",
         lineJoin: "round",
@@ -313,6 +322,14 @@ export default function AccessMapInner({
   const [blockMode, setBlockMode] = useState(false);
   const [hoverNode, setHoverNode] = useState<GraphNode | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [userClosed, setUserClosed] = useState<Set<string>>(() => new Set());
+  const onUserClosedChange = (key: string, closed: boolean) =>
+    setUserClosed((prev) => {
+      const next = new Set(prev);
+      if (closed) next.add(key);
+      else next.delete(key);
+      return next;
+    });
 
   const canBlock = typeof onEdgeBlock === "function";
   const blocking = canBlock && blockMode;
@@ -327,20 +344,14 @@ export default function AccessMapInner({
   const start = startId ? (nodeById.get(startId) ?? null) : null;
   const end = endId ? (nodeById.get(endId) ?? null) : null;
 
-  // Fit to the highlighted route, or to the two chosen points if no route yet.
-  const fitPoints: [number, number][] = active
-    ? active.route.coordinates
-    : start && end
-      ? [
-          [start.lat, start.lon],
-          [end.lat, end.lon],
-        ]
-      : [];
-  const fitSig = active
-    ? `r:${active.key}:${active.route.edgeIds.join(",")}`
-    : start && end
-      ? `p:${start.id}:${end.id}`
-      : "";
+  // Fit both primary routes (recommended + shortest) and both markers.
+  const primary = entries.filter((e) => e.key === "recommended" || e.key === "shortest");
+  const fitPoints: [number, number][] = [
+    ...primary.flatMap((e) => e.route.coordinates),
+    ...(start ? [[start.lat, start.lon] as [number, number]] : []),
+    ...(end ? [[end.lat, end.lon] as [number, number]] : []),
+  ];
+  const fitSig = start && end ? `${start.id}:${end.id}:${primary.map((e) => e.route.edgeIds.length + ":" + e.route.distance.toFixed(0)).join("|")}` : "";
 
   useEffect(() => {
     if (!notice) return;
@@ -367,6 +378,7 @@ export default function AccessMapInner({
         minZoom={13}
         maxZoom={19}
         zoomControl={false}
+        preferCanvas
         className="h-full w-full"
       >
         <TileLayer
@@ -394,6 +406,8 @@ export default function AccessMapInner({
           slopeOverlay={slopeOverlay}
           blockMode={blocking}
           onEdgeBlock={onEdgeBlock}
+          userClosed={userClosed}
+          onUserClosedChange={onUserClosedChange}
         />
         <RouteLayer
           entries={entries}
@@ -474,7 +488,7 @@ export default function AccessMapInner({
         canBlock={canBlock}
         blockMode={blocking}
         onBlockModeChange={setBlockMode}
-        hasBlocked={pairs.some((p) => p.blocked)}
+        hasBlocked={pairs.some((p) => p.blocked && userClosed.has(p.key))}
       />
 
       {isLoading && (
