@@ -1,0 +1,173 @@
+{
+  "objectIdFieldName" : "OBJECTID", 
+  "uniqueIdField" : 
+  {
+    "name" : "OBJECTID", 
+    "isSystemMaintained" : true
+  }, 
+  "globalIdFieldName" : "", 
+  "geometryProperties" : 
+  {
+    "shapeLengthFieldName" : "Shape__Length", 
+    "units" : "esriMeters"
+  }, 
+  "geometryType" : "esriGeometryPolyline", 
+  "spatialReference" : {
+    "wkid" : 102100, 
+    "latestWkid" : 3857
+  }, 
+  "fields" : [
+    {
+      "name" : "OBJECTID", 
+      "type" : "esriFieldTypeOID", 
+      "alias" : "OBJECTID", 
+      "sqlType" : "sqlTypeOther", 
+      "domain" : null, 
+      "defaultValue" : null
+    }, 
+    {
+      "name" : "Name", 
+      "type" : "esriFieldTypeString", 
+      "alias" : "Name", 
+      "sqlType" : "sqlTypeOther", 
+      "length" : 140, 
+      "domain" : null, 
+      "defaultValue" : null
+    }, 
+    {
+      "name" : "Attr_Slope", 
+      "type" : "esriFieldTypeSmallInteger", 
+      "alias" : "Attr_Slope", 
+      "sqlType" : "sqlTypeOther", 
+      "domain" : null, 
+      "defaultValue" : null
+    }, 
+    {
+      "name" : "Attr_Length", 
+      "type" : "esriFieldTypeSmallInteger", 
+      "alias" : "Attr_Length", 
+      "sqlType" : "sqlTypeOther", 
+      "domain" : null, 
+      "defaultValue" : null
+    }, 
+    {
+      "name" : "BarrierType", 
+      "type" : "esriFieldTypeSmallInteger", 
+      "alias" : "BarrierType", 
+      "sqlType" : "sqlTypeOther", 
+      "domain" : null, 
+      "defaultValue" : null
+    }, 
+    {
+      "name" : "Shape__Length", 
+      "type" : "esriFieldTypeDouble", 
+      "alias" : "Shape__Length", 
+      "sqlType" : "sqlTypeDouble", 
+      "domain" : null, 
+      "defaultValue" : null
+    }
+  ], 
+  "exceededTransferLimit" : true, 
+  "features" : [
+    {
+      "attributes" : {
+        "OBJECTID" : 1, 
+        "Name" : null, 
+        "Attr_Slope" : 2, 
+        "Attr_Length" : 1, 
+        "BarrierType" : 1, 
+        "Shape__Length" : 8.9999829460305367
+      }
+    }, 
+    {
+      "attributes" : {
+        "OBJECTID" : 2, 
+        "Name" : null, 
+        "Attr_Slope" : 2, 
+        "Attr_Length" : 1, 
+        "BarrierType" : 1, 
+        "Shape__Length" : 13.272177335805278
+      }
+    }, 
+    {
+      "attributes" : {
+        "OBJECTID" : 3, 
+        "Name" : "Melfa Rd", 
+        "Attr_Slope" : 2, 
+        "Attr_Length" : 1, 
+        "BarrierType" : 1, 
+        "Shape__Length" : 10.270876714470873
+      }
+    }, 
+    {
+      "attributes" : {
+        "OBJECTID" : 4, 
+        "Name" : null, 
+        "Attr_Slope" : 2, 
+        "Attr_Length" : 1, 
+        "BarrierType" : 1, 
+        "Shape__Length" : 11.287681264662275
+      }
+    }, 
+    {
+      "attributes" : {
+        "OBJECTID" : 5, 
+        "Name" : "Crescent Rd", 
+        "Attr_Slope" : 2, 
+        "Attr_Length" : 1, 
+        "BarrierType" : 1, 
+        "Shape__Length" : 9.0000354666761826
+      }
+    }, 
+    {
+      "attributes" : {
+        "OBJECTID" : 6, 
+        "Name" : "Crescent Rd", 
+        "Attr_Slope" : 2, 
+        "Attr_Length" : 1, 
+        "BarrierType" : 1, 
+        "Shape__Length" : 9.0000832208337478
+      }
+    }, 
+    {
+      "attributes" : {
+        "OBJECTID" : 7, 
+        "Name" : "Crescent Rd", 
+        "Attr_Slope" : 2, 
+        "Attr_Length" : 1, 
+        "BarrierType" : 1, 
+        "Shape__Length" : 8.9999476056618519
+      }
+    }, 
+    {
+      "attributes" : {
+        "OBJECTID" : 8, 
+        "Name" : "Crescent Rd", 
+        "Attr_Slope" : 2, 
+        "Attr_Length" : 1, 
+        "BarrierType" : 1, 
+        "Shape__Length" : 8.9999476056618519
+      }
+    }, 
+    {
+      "attributes" : {
+        "OBJECTID" : 9, 
+        "Name" : "Crescent Rd", 
+        "Attr_Slope" : 2, 
+        "Attr_Length" : 1, 
+        "BarrierType" : 1, 
+        "Shape__Length" : 8.9999476021036813
+      }
+    }, 
+    {
+      "attributes" : {
+        "OBJECTID" : 10, 
+        "Name" : "Memorial Rd", 
+        "Attr_Slope" : 2, 
+        "Attr_Length" : 1, 
+        "BarrierType" : 1, 
+        "Shape__Length" : 5.502846785375441
+      }
+    }
+  ]
+}
