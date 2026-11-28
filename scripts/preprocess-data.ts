@@ -204,15 +204,10 @@ segs.forEach((s, idx) => {
 
 interface Interval { s0: number; s1: number; factor: number; objectId: number }
 const intervalsBySeg = new Map<number, Interval[]>();
+type Hit = { seg: number; s0: number; s1: number };
 
-for (const rec of slopeById.values()) {
-  let anyMatched = false, anyAmbiguous = false, allMatched = true;
-  for (let k = 0; k < rec.coords.length - 1; k++) {
-    const p1 = proj.toXY(rec.coords[k]), p2 = proj.toXY(rec.coords[k + 1]);
-    const ls = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
-    if (ls < MIN_SLOPE_SUBSEG_M) continue;
-    slopeStats.subSegments++;
-
+/** Match one straight sub-segment of a UBC line to OSM base segments of a single way. */
+function matchSubSegment(p1: XY, p2: XY, ls: number): Hit[] | "none" | "ambiguous" {
     const cand = new Set<number>();
     const cells = (p: XY) => [Math.floor(p[0] / GRID_M), Math.floor(p[1] / GRID_M)];
     const [ax, ay] = cells(p1), [bx, by] = cells(p2);
@@ -249,13 +244,24 @@ for (const rec of slopeById.values()) {
       .filter(([, e]) => e.overlap >= MIN_COVERAGE * ls)
       .map(([wayId, e]) => ({ wayId, meanDist: e.wdist / e.overlap, hits: e.hits }))
       .sort((x, y) => x.meanDist - y.meanDist);
-    if (ranked.length === 0) { allMatched = false; continue; }
-    if (ranked.length > 1 && ranked[1].meanDist - ranked[0].meanDist < AMBIGUITY_MARGIN_M) {
-      anyAmbiguous = true; allMatched = false; continue;
-    }
+    if (ranked.length === 0) return "none";
+    if (ranked.length > 1 && ranked[1].meanDist - ranked[0].meanDist < AMBIGUITY_MARGIN_M) return "ambiguous";
+    return ranked[0].hits;
+}
+
+for (const rec of slopeById.values()) {
+  let anyMatched = false, anyAmbiguous = false, allMatched = true;
+  for (let k = 0; k < rec.coords.length - 1; k++) {
+    const p1 = proj.toXY(rec.coords[k]), p2 = proj.toXY(rec.coords[k + 1]);
+    const ls = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+    if (ls < MIN_SLOPE_SUBSEG_M) continue;
+    slopeStats.subSegments++;
+    const m = matchSubSegment(p1, p2, ls);
+    if (m === "none") { allMatched = false; continue; }
+    if (m === "ambiguous") { anyAmbiguous = true; allMatched = false; continue; }
     anyMatched = true;
     slopeStats.subSegmentsMatched++;
-    for (const h of ranked[0].hits) {
+    for (const h of m) {
       const list = intervalsBySeg.get(h.seg) ?? [];
       list.push({ s0: h.s0, s1: h.s1, factor: rec.factor, objectId: rec.objectId });
       intervalsBySeg.set(h.seg, list);
@@ -264,6 +270,34 @@ for (const rec of slopeById.values()) {
   if (anyMatched) { slopeStats.matched++; if (!allMatched) slopeStats.partiallyMatched++; }
   else if (anyAmbiguous) slopeStats.rejectedAmbiguous++;
   else slopeStats.rejectedNoCandidate++;
+}
+
+// UBC steep-route indicators (STAIRS="Steep", no factor). Recorded only as provenance
+// (edge.steepSource); never converted to a slopeFactor and never treated as stairs.
+const steepFeatures = readJson("ubc-steep-routes.geojson").features;
+const steepBySeg = new Map<number, { s0: number; s1: number; objectId: number }[]>();
+const steepStats = { records: steepFeatures.length, matched: 0, rejectedAmbiguous: 0, rejectedNoCandidate: 0, notSteep: 0 };
+for (const f of steepFeatures) {
+  if (f.properties?.STAIRS !== "Steep" || f.geometry?.type !== "LineString") { steepStats.notSteep++; continue; }
+  const coords: LatLon[] = f.geometry.coordinates.map((c: number[]) => [c[1], c[0]] as LatLon);
+  let any = false, amb = false;
+  for (let k = 0; k < coords.length - 1; k++) {
+    const p1 = proj.toXY(coords[k]), p2 = proj.toXY(coords[k + 1]);
+    const ls = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+    if (ls < MIN_SLOPE_SUBSEG_M) continue;
+    const m = matchSubSegment(p1, p2, ls);
+    if (m === "ambiguous") { amb = true; continue; }
+    if (m === "none") continue;
+    any = true;
+    for (const h of m) {
+      const list = steepBySeg.get(h.seg) ?? [];
+      list.push({ s0: h.s0, s1: h.s1, objectId: f.properties.OBJECTID });
+      steepBySeg.set(h.seg, list);
+    }
+  }
+  if (any) steepStats.matched++;
+  else if (amb) steepStats.rejectedAmbiguous++;
+  else steepStats.rejectedNoCandidate++;
 }
 
 // =====================================================================
@@ -296,11 +330,12 @@ segs.forEach((s, idx) => {
   const A: LatLon = [s.a.lat, s.a.lon], B: LatLon = [s.b.lat, s.b.lon];
 
   // Pieces along the segment: [start m, end m, factor|null, source|null]
-  type Piece = { s0: number; s1: number; factor: number | null; source: string | null; ids: Set<number> };
-  let pieces: Piece[] = [{ s0: 0, s1: s.len, factor: null, source: null, ids: new Set() }];
+  type Piece = { s0: number; s1: number; factor: number | null; source: string | null; ids: Set<number>; steep: string };
+  let pieces: Piece[] = [{ s0: 0, s1: s.len, factor: null, source: null, ids: new Set(), steep: "" }];
   const ivs = intervalsBySeg.get(idx);
-  if (ivs) {
-    const raw = [0, s.len, ...ivs.flatMap((v) => [v.s0, v.s1])].map((x) => Math.max(0, Math.min(s.len, x))).sort((a, b) => a - b);
+  const steepIvs = steepBySeg.get(idx) ?? [];
+  if (ivs || steepIvs.length) {
+    const raw = [0, s.len, ...(ivs ?? []).flatMap((v) => [v.s0, v.s1]), ...steepIvs.flatMap((v) => [v.s0, v.s1])].map((x) => Math.max(0, Math.min(s.len, x))).sort((a, b) => a - b);
     const bps: number[] = [0];
     for (const x of raw) if (x - bps[bps.length - 1] >= SNAP_M && s.len - x >= SNAP_M) bps.push(x);
     bps.push(s.len);
@@ -309,13 +344,16 @@ segs.forEach((s, idx) => {
       // A factor applies to a piece only if a matched interval covers >= 50% of it
       // (pieces differ from raw intervals by at most SNAP_M due to snapping).
       const plen = bps[k + 1] - bps[k];
-      const cover = ivs.filter((v) => Math.min(v.s1, bps[k + 1]) - Math.max(v.s0, bps[k]) >= 0.5 * plen);
+      const covers = <T extends { s0: number; s1: number }>(v: T) => Math.min(v.s1, bps[k + 1]) - Math.max(v.s0, bps[k]) >= 0.5 * plen;
+      const cover = (ivs ?? []).filter(covers);
+      const steepIds = steepIvs.filter(covers).map((v) => v.objectId);
+      const steepKey = [...new Set(steepIds)].sort((a, b) => a - b).join(",");
       const factors = new Set(cover.map((v) => v.factor));
       if (factors.size > 1) conflictingFactorPieces++;
       const factor = cover.length ? Math.max(...factors) : null; // conservative: highest cost wins
       const prev = pieces[pieces.length - 1];
-      if (prev && prev.factor === factor) { prev.s1 = bps[k + 1]; cover.forEach((v) => prev.ids.add(v.objectId)); }
-      else pieces.push({ s0: bps[k], s1: bps[k + 1], factor, source: null, ids: new Set(cover.map((v) => v.objectId)) });
+      if (prev && prev.factor === factor && prev.steep === steepKey) { prev.s1 = bps[k + 1]; cover.forEach((v) => prev.ids.add(v.objectId)); }
+      else pieces.push({ s0: bps[k], s1: bps[k + 1], factor, source: null, ids: new Set(cover.map((v) => v.objectId)), steep: steepKey });
     }
     for (const p of pieces) if (p.ids.size) p.source = `ubc-slope-barriers:OBJECTID=${[...p.ids].sort((a, b) => a - b).join(",")}`;
     if (pieces.length > 1) splitSegments++;
@@ -346,6 +384,7 @@ segs.forEach((s, idx) => {
       ...(t.name ? { name: t.name } : {}),
       ...(Number.isFinite(stepCount) ? { stepCount } : {}),
       ...(t.handrail ? { handrail: t.handrail } : {}),
+      ...(p.steep ? { steepSource: `ubc-steep-routes:OBJECTID=${p.steep}` } : {}),
     };
     for (const fwd of [true, false]) {
       const dirReason = s.dir && (s.dir === "fwd") !== fwd ? "oneway:foot" : null;
@@ -385,8 +424,49 @@ for (const e of walkable) { const a = find(e.from), b = find(e.to); if (a !== b)
 const compSizes: Record<string, number> = {};
 for (const n of parent.keys()) inc(compSizes, find(n));
 const sizes = Object.values(compSizes).sort((a, b) => b - a);
-
 const fwdEdges = edges.filter((e) => e.id.endsWith("-f")); // one per physical piece
+const mainRoot = Object.entries(compSizes).sort((a, b) => b[1] - a[1])[0]?.[0];
+const mainComponent = [...parent.keys()].filter((n) => find(n) === mainRoot).map((id) => nodes.get(id)!);
+
+// ---------- Named places (accessibility file) snapped to the main walkable component ----------
+// Observed OSM features only: named buildings/amenities/bus stops and tagged entrances.
+const MAX_PLACE_SNAP_M = 150;
+interface PlaceOut { id: string; name: string; kind: string; lat: number; lon: number; nodeId: string; snapDistance: number; wheelchair?: string }
+const places: PlaceOut[] = [];
+let placesTooFar = 0;
+for (const e of acc as (OsmEl & { lat?: number; lon?: number; geometry?: { lat: number; lon: number }[] })[]) {
+  const t = e.tags ?? {};
+  const kind = t.entrance ? "entrance" : t.building ? "building" : t.amenity ? t.amenity : t.highway === "bus_stop" ? "bus_stop" : null;
+  if (!kind || (!t.name && kind !== "entrance")) continue;
+  let lat: number, lon: number;
+  if (e.type === "node" && e.lat !== undefined && e.lon !== undefined) { lat = e.lat; lon = e.lon; }
+  else if (e.type === "way" && e.geometry?.length) {
+    lat = e.geometry.reduce((s, p) => s + p.lat, 0) / e.geometry.length;
+    lon = e.geometry.reduce((s, p) => s + p.lon, 0) / e.geometry.length;
+  } else continue;
+  let best: GraphNode | null = null, bestD = Infinity;
+  for (const n of mainComponent) { const d = haversine([lat, lon], [n.lat, n.lon]); if (d < bestD) { bestD = d; best = n; } }
+  if (!best || bestD > MAX_PLACE_SNAP_M) { placesTooFar++; continue; }
+  const name = t.name ?? `${t.ref ? `${t.ref} ` : ""}Entrance${t.wheelchair ? ` (wheelchair=${t.wheelchair})` : ""}`;
+  places.push({ id: `${e.type[0]}${e.id}`, name, kind, lat: r7(lat), lon: r7(lon), nodeId: best.id, snapDistance: r2(bestD), ...(t.wheelchair ? { wheelchair: t.wheelchair } : {}) });
+}
+places.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+
+// ---------- Accessibility edge-case audit (informs routing hard constraints) ----------
+const walkableNodeIds = new Set(parent.keys());
+const audit = {
+  raisedKerbWalkableNodes: [...nodes.values()].filter((n) => n.kerb === "raised" && walkableNodeIds.has(n.id)).length,
+  kerbNodesByValue: [...nodes.values()].reduce((o, n) => (n.kerb && inc(o, n.kerb), o), {} as Record<string, number>),
+  wheelchairNoWalkablePieces: fwdEdges.filter((e) => e.wheelchair === "no" && !e.blocked).length,
+  stairPiecesWithStepCount: fwdEdges.filter((e) => e.stairs && e.stepCount !== undefined).length,
+  stairPiecesWithHandrail: fwdEdges.filter((e) => e.stairs && e.handrail).length,
+  pedestrianAreaWays: osmWays.filter((w) => w.tags!.area === "yes").length,
+  longestPieceM: Math.max(...fwdEdges.map((e) => e.distance)),
+  piecesOver100m: fwdEdges.filter((e) => e.distance > 100).length,
+  slopeOnStairPieces: fwdEdges.filter((e) => e.stairs && e.slopeFactor !== null).length,
+  slopeOnBlockedPieces: fwdEdges.filter((e) => e.blocked && e.slopeFactor !== null).length,
+};
+
 const sum = (xs: GraphEdge[]) => r2(xs.reduce((d, e) => d + e.distance, 0));
 const slopeDist: Record<string, { pieces: number; lengthM: number }> = {};
 for (const e of fwdEdges) {
@@ -426,6 +506,12 @@ const stats = {
     conflictingFactorPieces,
     distributionByFactor: slopeDist,
   },
+  steepRoutes: {
+    ...steepStats,
+    flaggedPieces: fwdEdges.filter((e) => e.steepSource).length,
+    flaggedLengthM: sum(fwdEdges.filter((e) => e.steepSource)),
+    flaggedWithKnownFactor: fwdEdges.filter((e) => e.steepSource && e.slopeFactor !== null).length,
+  },
   connectivity: {
     walkableNodes: parent.size,
     components: sizes.length,
@@ -434,11 +520,14 @@ const stats = {
     componentsOfSize1to5: sizes.filter((x) => x <= 5).length,
     top5Sizes: sizes.slice(0, 5),
   },
+  places: { exported: places.length, droppedOverSnapLimit: placesTooFar, byKind: places.reduce((o, p) => (inc(o, p.kind), o), {} as Record<string, number>) },
+  audit,
 };
 
 const graph: CampusGraph = { nodes: [...nodes.values()].sort((a, b) => (a.id < b.id ? -1 : 1)), edges };
 mkdirSync(OUT, { recursive: true });
 writeFileSync(join(OUT, "campus-graph.json"), JSON.stringify(graph));
 writeFileSync(join(OUT, "graph-stats.json"), JSON.stringify(stats, null, 2));
+writeFileSync(join(OUT, "campus-places.json"), JSON.stringify(places));
 console.log(JSON.stringify(stats, null, 2));
 if (dupEdgeIds || danglingEdgeRefs) { console.error("VALIDATION FAILED"); process.exit(1); }

@@ -87,7 +87,7 @@ All raw datasets are in the root `data/` directory.
 | ubc-slope-barriers.geojson | First 2,000 UBC slope-related line features |
 | ubc-slope-barriers-part2.geojson | Remaining 566 UBC slope-related line features |
 | ubc-slope-sample.json | Reference sample for understanding the slope dataset schema |
-| ubc-steep-routes.geojson | Supplementary steep route information (13 features; not used in the graph) |
+| ubc-steep-routes.geojson | Supplementary steep route information (13 features, `STAIRS=Steep`, `SLOPE=null`; matched to edges as `steepSource` provenance only) |
 
 Verified findings: 9,658 OSM nodes; 2,673 OSM ways; 184 ways tagged `highway=steps`; 1,970 ways with surface information; zero missing OSM node references; 2,566 unique UBC slope records; zero duplicate slope OBJECTIDs.
 
@@ -131,18 +131,70 @@ loadCampusGraph(): Promise<CampusGraph>                               // lib/dat
 calculateRoutes(graph, startId, endId, preferences): RoutingResult   // lib/routing.ts
 ```
 
-### Data layer integration notes
+### Data layer integration contract
 
-- **Generate the graph first:** `node scripts/preprocess-data.ts` (Node ≥ 23.6, no dependencies). It writes `data/processed/campus-graph.json` and `data/processed/graph-stats.json` (both gitignored).
-- **Loader:** `loadCampusGraph()` works in both server and client code. On the server it reads the file from disk; in the browser it fetches `/api/campus-graph` (`app/api/campus-graph/route.ts`). The result is memoised.
-- **Blocked edges stay in the graph** with `blocked: true` and an optional `blockedReason` (e.g. `access=private`, `foot=no`, `sidewalk=separate`, `barrier=gate;locked`, `oneway:foot`). Routing must skip them. Both directions of an edge always exist; a direction that pedestrians may not use is marked blocked.
-- **Edge IDs:** `w{wayId}-{segmentIndex}[.{piece}]-f|-r`. A piece suffix appears when a segment was split at slope boundaries; split nodes have IDs `w{wayId}-{i}-s{k}`, and OSM nodes have IDs `n{osmId}`.
-- **Optional edge fields:** `wayId`, `highway`, `name`, `incline` (raw OSM, flipped on reverse edges), `stepCount`, `handrail`, `blockedReason`. **Optional node fields:** `barrier`, `kerb`, `wheelchair`. Kerbs never block an edge; routing may use them for wheelchair constraints.
-- `stairs` is true only for `highway=steps`. `surface` and `wheelchair` are raw OSM values or `null`.
-- `slopeSource` is `ubc-slope-barriers:OBJECTID=…` for matched edges, otherwise `null`.
-- Motor-vehicle `oneway` tags are never applied to pedestrians.
-- `lib/graph.ts` provides `indexGraph()` (walkable adjacency) and `nearestWalkableNode()`.
-- Current graph: 10,453 nodes, 23,890 directed edges, 1,004 slope-matched segments (7.8 km), 98% of walkable nodes in the largest connected component. Full statistics are in `graph-stats.json`.
+**Setup after every clone (required).** The generated files are gitignored and are a runtime dependency. Without them, `loadCampusGraph()` throws a message naming the command, and `/api/campus-graph` returns HTTP 503.
+
+```bash
+node scripts/preprocess-data.ts                                 # Node >= 23.6 (native TS)
+node --experimental-strip-types scripts/preprocess-data.ts      # Node 22.6 – 23.5
+```
+
+The script takes about 0.5 s and needs no packages. It reads the six files in `data/` and writes three files to `data/processed/`: `campus-graph.json` (7.8 MB), `campus-places.json` and `graph-stats.json` (validation report). Output is deterministic apart from `generatedAt`. Rerun it after any change to `data/` or to the script. The Next.js server needs Node ≥ 22.3.
+
+**`lib/data-loader.ts`** (works in server and client code; results are memoised and retried after a failure)
+
+```ts
+loadCampusGraph(): Promise<CampusGraph>      // server: reads disk · browser: GET /api/campus-graph
+loadCampusPlaces(): Promise<CampusPlace[]>   // server: reads disk · browser: GET /api/campus-graph?part=places
+interface CampusPlace { id: string; name: string; kind: string; lat: number; lon: number;
+                        nodeId: string; snapDistance: number; wheelchair?: string }
+```
+
+`CampusPlace` holds 79 observed OSM features: buildings, tagged entrances, bus stops and amenities. Each `nodeId` is already snapped to the main walkable component, at most 150 m away.
+
+**API** (`app/api/campus-graph/route.ts`): `GET /api/campus-graph` returns `CampusGraph` JSON; `GET /api/campus-graph?part=places` returns `CampusPlace[]`. It returns 503 with `{ error }` if the files are missing. Responses are cached in memory, are not compressed, and are for local use only.
+
+**`lib/graph.ts`**
+
+```ts
+indexGraph(graph): { nodeById, edgeById, outgoing /* non-blocked edges, stairs included */, mainComponent: Set<string> }
+nearestWalkableNode(index, lat, lon, { maxDistanceM = 75, mainComponentOnly = true }?): { node: GraphNode; distance: number } | null
+```
+
+**`CampusGraph` semantics** (types are in `lib/types.ts`):
+- `nodes` and `edges` arrays. Every physical segment has two directed edges, `…-f` and `…-r`.
+- **Blocked edges stay in the graph** with `blocked: true` and a `blockedReason`. Routing must skip them. Reasons are `foot=no|private`, `access=no|private` (without a `foot` permission), `sidewalk=separate` (a road whose sidewalks are mapped as separate ways), and impassable barriers: a gate that is locked or private, a fence, a wall. A `oneway:foot` reason marks a direction pedestrians can't take; none exists in the current data. Motor-vehicle `oneway` is never applied to pedestrians.
+- **IDs:** OSM nodes are `n{osmId}`; slope split points are `w{wayId}-{i}-s{k}`; edges are `w{wayId}-{i}[.{piece}]-f|r`. All IDs are deterministic.
+- **`stairs`:** true only for `highway=steps`. `surface` and `wheelchair` are raw OSM values or `null`.
+- **`slopeFactor`:** 2, 4, 8 (UBC relative cost) or `null` = unknown, never flat. `slopeSource` is `ubc-slope-barriers:OBJECTID=…` or `null`.
+- **Optional edge metadata:** `wayId`, `highway`, `name`, `incline` (raw OSM, flipped on reverse edges), `stepCount`, `handrail`, `blockedReason`, `steepSource` (`ubc-steep-routes:OBJECTID=…`; it is not a factor and does not mean stairs).
+- **Optional node metadata:** `barrier`, `kerb`, `wheelchair`. Kerbs never block an edge.
+
+**Data facts that affect routing:**
+- 67 walkable segments are tagged `wheelchair=no`, a likely hard constraint for wheelchair profiles.
+- 10 walkable nodes have `kerb=raised`.
+- 19 pedestrian plazas are mapped as areas, so routes follow their perimeter.
+- Edges can be up to 280 m long.
+- About 94% of walkable distance has `slopeFactor === null`.
+
+Current graph: 10,458 nodes, 23,900 directed edges, 1,007 slope-matched segments (7.8 km), 98% of walkable nodes in the largest component.
+
+### Demonstration pairs (preliminary, re-verify with `calculateRoutes`)
+
+These come from a scratch validator, not the production engine. The validator excludes blocked edges and stairs. It builds candidates from the shortest-distance route plus routes with stronger slope weights, discards any longer than `shortest × (1 + maxDetourPercent/100)`, and picks the lowest cost under the user's preferences. Cost is `distance × (1 + s × (factor − 1))`; for unknown slopes it is `distance × (1 + 0.2s)` when `penalizeUnknown` is on, and `distance` otherwise. **Nothing is hardcoded.** "4/8" means distance on known factor-4 or factor-8 segments.
+
+Base preferences: `{ avoidStairs: true, preferPaved: false, penalizeUnknown: false, slopeSensitivity: 1, maxDetourPercent: 30 }`. Then vary `maxDetourPercent` to 10 and `slopeSensitivity` to 0.
+
+| # | Start → destination (node, [lat, lon]) | Shortest | Personalized (s=1, 30%) | s=1, 10% | s=0 |
+|---|---|---|---|---|---|
+| **1 (main)** | Djavad Mowafaghian Centre for Brain Health `n12674021417` [49.2644281, -123.2447449] → Swing Space Building `n1149427664` [49.2628941, -123.2542753] | 988 m · 4/8: 97 m (Stores Rd / Biological Sciences Rd; 71 m also UBC steep-flagged) · unknown 79% | 1,125 m (+13.8%) via University Blvd · 4/8: 0 m · unknown 89% | 989 m (≈ shortest) | shortest |
+| 2 | Frederic Wood Theatre `n677177245` [49.2678556, -123.2570651] → Millennial Time Machine `n5470278437` [49.2675927, -123.2546515] | 338 m · 4/8: 18 m (Mathematics Rd) · unknown 88% | 384 m (+13.8%) via Crescent Rd / Main Mall · 4/8: 0 m · unknown 98% | shortest | shortest |
+| 3 | Swing Space Building `n1149427664` → Tim Hortons `n7418077158` [49.2600816, -123.2483847] | 638 m · 4/8: 38 m · unknown 90% | 728 m (+14.1%) · 4/8: 0 m · unknown 93% | ≈ shortest | shortest |
+
+Pairs 1 and 2 keep the same recommendation with `penalizeUnknown: true`. Pair 3 does not. All routes are step-free.
+
+> **Limitation. Show this in the UI and say it when presenting.** The personalized route avoids **known** high slope-cost segments, but it has **more distance with no slope data** (for example, 79% → 89% unknown). It is not guaranteed to be gentler, and nothing here certifies wheelchair accessibility. Say "avoids known steeper segments", not "gentler" or "accessible", and always show the share of unknown slope.
 
 ## 9. Routing algorithm principles
 
@@ -200,7 +252,7 @@ AccessPath is a hackathon prototype, not a certified accessibility navigation sy
 
 - Build incrementally and prioritize a working end-to-end application.
 - Do not block independent workstreams unnecessarily. Use temporary test fixtures where another developer's implementation is not ready, and remove temporary mock data from the final integrated application.
-- Avoid unnecessary dependencies. Do not change `package.json` or `pnpm-lock.yaml` without coordination. Known issue: `pnpm-lock.yaml` currently has empty specifiers, so `pnpm install --frozen-lockfile` fails. Coordinate a single lockfile regeneration.
+- Avoid unnecessary dependencies. Do not change `package.json` or `pnpm-lock.yaml` without coordination. Known issue: `pnpm-lock.yaml` currently has empty specifiers, so `pnpm install --frozen-lockfile` fails. A plain `npm install` also fails with ERESOLVE on React 19 peer dependencies; `--legacy-peer-deps` works. Coordinate a single lockfile regeneration, together with the Leaflet dependencies.
 - Do not perform unrelated refactoring. Keep components and algorithms modular.
 - Do not automatically commit, push or merge without developer approval.
 - Run relevant tests and verify the production build.
