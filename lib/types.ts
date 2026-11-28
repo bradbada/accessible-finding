@@ -37,6 +37,8 @@ export interface GraphEdge {
   stepCount?: number;
   handrail?: string;
   blockedReason?: string;
+  /** UBC steep-route indicator provenance ("ubc-steep-routes:OBJECTID=…"). Not a slope factor, not stairs. */
+  steepSource?: string;
 }
 
 export interface CampusGraph {
