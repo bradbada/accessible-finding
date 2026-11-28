@@ -1,82 +1,178 @@
-import Link from "next/link"
-import { Button } from "@/components/ui/button"
+'use client';
 
-export default function Home() {
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AccessMap, type RouteKey, type SelectionMode } from '@/components/access-map';
+import { mockGraph } from '@/components/access-map.mock';
+import { NavigationSidebar } from '@/components/navigation-sidebar';
+import { MOBILITY_PRESETS } from '@/components/preferences-panel';
+import {
+  loadCampusGraph,
+  loadCampusPlaces,
+  type CampusPlace,
+} from '@/lib/data-loader';
+import { calculateRoutes } from '@/lib/routing';
+import type { CampusGraph, RoutingPreferences } from '@/lib/types';
+
+export default function HomePage() {
+  const [rawGraph, setRawGraph] = useState<CampusGraph | null>(null);
+  const [places, setPlaces] = useState<CampusPlace[]>([]);
+  const [isDemoData, setIsDemoData] = useState(false);
+  const [isLoadingGraph, setIsLoadingGraph] = useState(true);
+
+  const [startId, setStartId] = useState<string | null>(null);
+  const [endId, setEndId] = useState<string | null>(null);
+  const [selectionMode, setSelectionMode] = useState<SelectionMode>(null);
+  const [activeRoute, setActiveRoute] = useState<RouteKey | null>('recommended');
+  const [preferences, setPreferences] = useState<RoutingPreferences>(
+    () => ({ ...MOBILITY_PRESETS[0].preferences }),
+  );
+  const [blockedOverrides, setBlockedOverrides] = useState<Record<string, boolean>>(
+    {},
+  );
+
+  // Load processed UBC campus graph & places; fall back to mockGraph if not generated yet.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function init() {
+      try {
+        const [loadedGraph, loadedPlaces] = await Promise.all([
+          loadCampusGraph(),
+          loadCampusPlaces().catch(() => [] as CampusPlace[]),
+        ]);
+        if (cancelled) return;
+        setRawGraph(loadedGraph);
+        setPlaces(loadedPlaces);
+        setIsDemoData(false);
+
+        if (loadedPlaces.length >= 2) {
+          setStartId(loadedPlaces[0].nodeId);
+          setEndId(loadedPlaces[1].nodeId);
+        } else if (loadedGraph.nodes.length >= 2) {
+          setStartId(loadedGraph.nodes[0].id);
+          setEndId(loadedGraph.nodes[loadedGraph.nodes.length - 1].id);
+        }
+      } catch {
+        if (cancelled) return;
+        setRawGraph(mockGraph);
+        setPlaces([]);
+        setIsDemoData(true);
+        setStartId('a1');
+        setEndId('c3');
+      } finally {
+        if (!cancelled) setIsLoadingGraph(false);
+      }
+    }
+
+    init();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Apply user-toggled edge blocks on top of the loaded graph
+  const effectiveGraph = useMemo<CampusGraph | null>(() => {
+    if (!rawGraph) return null;
+    const overrideKeys = Object.keys(blockedOverrides);
+    if (overrideKeys.length === 0) return rawGraph;
+
+    return {
+      nodes: rawGraph.nodes,
+      edges: rawGraph.edges.map((edge) =>
+        edge.id in blockedOverrides
+          ? { ...edge, blocked: blockedOverrides[edge.id] }
+          : edge,
+      ),
+    };
+  }, [rawGraph, blockedOverrides]);
+
+  const blockedEdgeCount = useMemo(() => {
+    if (!effectiveGraph) return 0;
+    return effectiveGraph.edges.filter((e) => e.blocked).length;
+  }, [effectiveGraph]);
+
+  // Recalculate routes whenever graph, endpoints, or preferences change
+  const routes = useMemo(() => {
+    if (!effectiveGraph || !startId || !endId) return null;
+    return calculateRoutes(effectiveGraph, startId, endId, preferences);
+  }, [effectiveGraph, startId, endId, preferences]);
+
+  const handleNodeSelect = useCallback(
+    (nodeId: string, mode: 'start' | 'end') => {
+      if (mode === 'start') {
+        setStartId(nodeId);
+      } else {
+        setEndId(nodeId);
+      }
+      setSelectionMode(null);
+      setActiveRoute('recommended');
+    },
+    [],
+  );
+
+  const handleEdgeBlock = useCallback((edgeId: string, blocked: boolean) => {
+    setBlockedOverrides((prev) => ({ ...prev, [edgeId]: blocked }));
+  }, []);
+
+  const handleSwapEndpoints = useCallback(() => {
+    setStartId(endId);
+    setEndId(startId);
+    setActiveRoute('recommended');
+  }, [startId, endId]);
+
+  const handlePreferencesChange = useCallback((next: RoutingPreferences) => {
+    setPreferences(next);
+    setActiveRoute('recommended');
+  }, []);
+
   return (
-    <div className="min-h-screen bg-gradient-to-b from-blue-50 to-white">
-      {/* Hero Section */}
-      <div className="container mx-auto px-4 py-16">
-        <div className="max-w-4xl mx-auto text-center">
-          <h1 className="text-5xl md:text-6xl font-bold text-gray-900 mb-6">Hackathon Boilerplate</h1>
-          <p className="text-xl text-gray-600 mb-8">
-            A ready-to-use Next.js + Tailwind CSS starter for your next hackathon project. Start building amazing things
-            in minutes!
-          </p>
-          <div className="flex gap-4 justify-center flex-wrap">
-            <Button size="lg" asChild>
-              <Link href="/about">Get Started</Link>
-            </Button>
-            <Button size="lg" variant="outline" asChild>
-              <a href="https://nextjs.org/docs" target="_blank" rel="noopener noreferrer">
-                View Docs
-              </a>
-            </Button>
-          </div>
-        </div>
-
-        {/* Features Grid */}
-        <div className="mt-20 grid grid-cols-1 md:grid-cols-3 gap-8 max-w-5xl mx-auto">
-          <FeatureCard
-            title="⚡ Fast Setup"
-            description="Get started in seconds with npm install and npm run dev. No complex configuration needed."
-          />
-          <FeatureCard
-            title="🎨 Tailwind CSS"
-            description="Beautiful, responsive designs with utility-first CSS. No need to write custom stylesheets."
-          />
-          <FeatureCard
-            title="🚀 Next.js Power"
-            description="Full-stack framework with API routes, server components, and optimized performance."
-          />
-          <FeatureCard
-            title="📱 Mobile First"
-            description="Responsive by default. Your app looks great on all devices out of the box."
-          />
-          <FeatureCard
-            title="🔧 Developer Friendly"
-            description="Hot reload, TypeScript support, and excellent error messages for fast development."
-          />
-          <FeatureCard
-            title="☁️ Easy Deploy"
-            description="Deploy to Vercel with one click. Your app goes live in minutes, not hours."
-          />
-        </div>
-
-        {/* Quick Start Section */}
-        <div className="mt-20 max-w-3xl mx-auto">
-          <h2 className="text-3xl font-bold text-center mb-8">Quick Start</h2>
-          <div className="bg-gray-900 text-gray-100 rounded-lg p-6 font-mono text-sm">
-            <div className="mb-2">
-              <span className="text-gray-500"># Install dependencies</span>
-            </div>
-            <div className="mb-4">npm install</div>
-            <div className="mb-2">
-              <span className="text-gray-500"># Start development server</span>
-            </div>
-            <div className="mb-4">npm run dev</div>
-            <div className="text-green-400">✓ Ready on http://localhost:3000</div>
-          </div>
-        </div>
+    <main className="flex h-screen w-screen flex-col-reverse overflow-hidden bg-slate-950 md:flex-row">
+      <div className="h-[55vh] min-h-0 w-full shrink-0 md:h-full md:w-auto">
+        <NavigationSidebar
+          graph={effectiveGraph}
+          places={places}
+          isDemoData={isDemoData}
+          isLoadingGraph={isLoadingGraph}
+          startId={startId}
+          endId={endId}
+          onStartChange={(id) => {
+            setStartId(id);
+            setActiveRoute('recommended');
+          }}
+          onEndChange={(id) => {
+            setEndId(id);
+            setActiveRoute('recommended');
+          }}
+          onSwapEndpoints={handleSwapEndpoints}
+          selectionMode={selectionMode}
+          onSelectionModeChange={setSelectionMode}
+          preferences={preferences}
+          onPreferencesChange={handlePreferencesChange}
+          routes={routes}
+          activeRoute={activeRoute}
+          onSelectRoute={setActiveRoute}
+          blockedEdgeCount={blockedEdgeCount}
+          onResetBlocked={() => setBlockedOverrides({})}
+        />
       </div>
-    </div>
-  )
-}
 
-function FeatureCard({ title, description }: { title: string; description: string }) {
-  return (
-    <div className="bg-white rounded-lg shadow-md p-6 hover:shadow-lg transition-shadow">
-      <h3 className="text-xl font-bold mb-3">{title}</h3>
-      <p className="text-gray-600">{description}</p>
-    </div>
-  )
+      <section
+        aria-label="Interactive UBC Vancouver campus map"
+        className="relative h-[45vh] min-h-0 flex-1 md:h-full"
+      >
+        <AccessMap
+          graph={effectiveGraph}
+          startId={startId}
+          endId={endId}
+          routes={routes}
+          activeRoute={activeRoute}
+          selectionMode={selectionMode}
+          onNodeSelect={handleNodeSelect}
+          onEdgeBlock={handleEdgeBlock}
+          onRouteSelect={setActiveRoute}
+          isLoading={isLoadingGraph}
+        />
+      </section>
+    </main>
+  );
 }
