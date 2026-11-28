@@ -109,7 +109,7 @@ export function MapLegend({
     <section
       aria-label="Map legend"
       className={cx(
-        "w-60 rounded-lg border border-border bg-background/95 text-xs text-foreground shadow-md backdrop-blur",
+        "w-52 rounded-lg border border-border bg-background/95 text-xs text-foreground shadow-md backdrop-blur",
         className,
       )}
     >
@@ -117,7 +117,7 @@ export function MapLegend({
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className="flex w-full items-center justify-between px-3 py-2 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+        className="flex w-full items-center justify-between px-3 py-1.5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
       >
         Legend
         <span aria-hidden className="text-muted-foreground">
@@ -126,7 +126,7 @@ export function MapLegend({
       </button>
 
       {open && (
-        <div className="space-y-3 border-t border-border px-3 pb-3 pt-2">
+        <div className="space-y-2 border-t border-border px-3 pb-2 pt-2">
           <div>
             <h3 className="mb-1 font-medium text-muted-foreground">Routes</h3>
             <ul className="space-y-1">

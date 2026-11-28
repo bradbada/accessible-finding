@@ -6,35 +6,27 @@
 
 import type { GraphEdge, GraphNode, RouteResult } from './types';
 
-/** Average pedestrian walking speed (m/s ≈ 5 km/h). */
-const WALKING_SPEED_MS = 1.4;
-
-/** Surfaces that are considered "paved" for statistics. */
-const PAVED_SURFACES = new Set([
+/** Surfaces treated as paved for statistics and the preferPaved penalty (raw OSM values). */
+export const PAVED_SURFACES = new Set([
   'paved',
   'asphalt',
   'concrete',
+  'concrete:plates',
+  'concrete:lanes',
   'paving_stones',
   'sett',
 ]);
 
-/** Surfaces that are rough / inaccessible. */
-const UNPAVED_SURFACES = new Set([
-  'gravel',
-  'dirt',
-  'grass',
-  'sand',
-  'mud',
-  'earth',
-  'ground',
-]);
-
-/** Slope factors above this threshold count as "steep". */
-const STEEP_THRESHOLD = 1.5;
+/**
+ * `steepDistance` counts known UBC slope factors >= this value (factors 4 and 8,
+ * the "high slope-cost" classes). Factor 2 is the mildest known class and is not
+ * reported as steep. Factors are relative costs, not gradients.
+ */
+export const STEEP_THRESHOLD = 4;
 
 /**
- * Build a fully-populated RouteResult from an ordered list of node IDs
- * and edges, plus the weighted cost from Dijkstra.
+ * Build a fully-populated RouteResult from an ordered list of node IDs and the
+ * directed edges traversed between them, plus the route's preference cost.
  */
 export function buildRouteResult(
   nodeIds: string[],
@@ -50,49 +42,35 @@ export function buildRouteResult(
   let maxKnownSlopeFactor: number | null = null;
 
   const coordinates: [number, number][] = [];
+  const start = nodeMap.get(nodeIds[0]);
+  if (start) coordinates.push([start.lat, start.lon]);
 
-  for (let i = 0; i < nodeIds.length; i++) {
-    // Add node position
-    const node = nodeMap.get(nodeIds[i]);
-    if (i === 0 && node) {
-      coordinates.push([node.lat, node.lon]);
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i];
+    distance += edge.distance;
+
+    if (edge.stairs) stairsCount++;
+
+    if (edge.slopeFactor !== null) {
+      if (maxKnownSlopeFactor === null || edge.slopeFactor > maxKnownSlopeFactor) {
+        maxKnownSlopeFactor = edge.slopeFactor;
+      }
+      if (edge.slopeFactor >= STEEP_THRESHOLD) steepDistance += edge.distance;
+    } else {
+      unknownSlopeDistance += edge.distance;
     }
 
-    if (i < edges.length) {
-      const edge = edges[i];
-      distance += edge.distance;
+    if (edge.surface !== null && PAVED_SURFACES.has(edge.surface)) {
+      pavedDistance += edge.distance;
+    }
 
-      if (edge.stairs) stairsCount++;
-
-      if (edge.slopeFactor !== null) {
-        if (maxKnownSlopeFactor === null || edge.slopeFactor > maxKnownSlopeFactor) {
-          maxKnownSlopeFactor = edge.slopeFactor;
-        }
-        if (edge.slopeFactor >= STEEP_THRESHOLD) {
-          steepDistance += edge.distance;
-        }
-      } else {
-        unknownSlopeDistance += edge.distance;
-      }
-
-      if (edge.surface !== null && PAVED_SURFACES.has(edge.surface)) {
-        pavedDistance += edge.distance;
-      }
-
-      // Add edge intermediate geometry
-      const isForward = edge.from === nodeIds[i];
-      const geomPoints = isForward
-        ? edge.geometry
-        : [...edge.geometry].reverse();
-      for (const pt of geomPoints) {
-        coordinates.push(pt);
-      }
-
-      // Add end-of-edge node
-      const endNode = nodeMap.get(nodeIds[i + 1]);
-      if (endNode) {
-        coordinates.push([endNode.lat, endNode.lon]);
-      }
+    // Edges are directed, so geometry already runs from edge.from to edge.to.
+    // Skip the first point (it equals the previous end point) to avoid duplicates.
+    if (edge.geometry.length >= 2) {
+      for (let k = 1; k < edge.geometry.length; k++) coordinates.push(edge.geometry[k]);
+    } else {
+      const end = nodeMap.get(nodeIds[i + 1]);
+      if (end) coordinates.push([end.lat, end.lon]);
     }
   }
 
@@ -110,29 +88,33 @@ export function buildRouteResult(
   };
 }
 
-/**
- * Heuristic accessibility score (0–100, higher = more accessible).
- * Used internally to rank candidate routes; not part of the shared contract.
- */
-export function accessibilityScore(r: RouteResult): number {
-  if (r.distance === 0) return 100;
+/** Numbers the UI needs to explain a recommendation. All values are derived from RouteResult. */
+export interface RouteTradeoff {
+  extraDistance: number; // metres (recommended − shortest)
+  extraDistancePercent: number;
+  steepDistanceAvoided: number; // metres of known factor 4/8 avoided (negative = added)
+  stairsAvoided: number;
+  pavedDistanceGained: number;
+  shortestUnknownSlopePercent: number;
+  recommendedUnknownSlopePercent: number;
+  /** True when the recommended route has more unknown-slope share: it is NOT confirmed gentler. */
+  moreUnknownSlope: boolean;
+  costReductionPercent: number; // by the user's preference cost
+}
 
-  let score = 100;
-
-  // Stair penalty
-  score -= r.stairsCount * 15;
-
-  // Steep-slope penalty
-  if (r.maxKnownSlopeFactor !== null && r.maxKnownSlopeFactor > STEEP_THRESHOLD) {
-    score -= Math.min(30, (r.maxKnownSlopeFactor - STEEP_THRESHOLD) * 20);
-  }
-
-  // Unpaved-fraction penalty
-  const pavedFraction = r.distance > 0 ? r.pavedDistance / r.distance : 1;
-  score -= (1 - pavedFraction) * 20;
-
-  // Unknown-slope penalty
-  if (r.unknownSlopeDistance > 0) score -= 5;
-
-  return Math.max(0, Math.min(100, Math.round(score)));
+export function compareRoutes(shortest: RouteResult, recommended: RouteResult): RouteTradeoff {
+  const pct = (part: number, whole: number) => (whole > 0 ? (100 * part) / whole : 0);
+  const su = pct(shortest.unknownSlopeDistance, shortest.distance);
+  const ru = pct(recommended.unknownSlopeDistance, recommended.distance);
+  return {
+    extraDistance: recommended.distance - shortest.distance,
+    extraDistancePercent: pct(recommended.distance - shortest.distance, shortest.distance),
+    steepDistanceAvoided: shortest.steepDistance - recommended.steepDistance,
+    stairsAvoided: shortest.stairsCount - recommended.stairsCount,
+    pavedDistanceGained: recommended.pavedDistance - shortest.pavedDistance,
+    shortestUnknownSlopePercent: su,
+    recommendedUnknownSlopePercent: ru,
+    moreUnknownSlope: ru > su + 0.5,
+    costReductionPercent: pct(shortest.weightedCost - recommended.weightedCost, shortest.weightedCost),
+  };
 }

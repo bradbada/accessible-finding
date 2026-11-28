@@ -5,21 +5,26 @@
  *
  * Strategy
  * --------
- * 1.  Build an adjacency list from the campus graph.
- * 2.  Run Dijkstra with *pure physical distance* (respecting hard
- *     accessibility constraints) to find the **shortest feasible route**.
- * 3.  Run Dijkstra several more times with different weighted-cost
- *     profiles (slope sensitivity, surface penalties, unknown-slope
- *     penalty) to discover alternative **accessibility-weighted** routes.
- * 4.  Deduplicate candidates by node-sequence identity.
- * 5.  Filter candidates: each must be ≤ shortestFeasible × (1 + maxDetour%).
- * 6.  Rank by accessibility score (higher → better), break ties by distance.
- * 7.  Return the best candidate as `recommended` and the rest as
- *     `alternatives`.
+ * 1.  Use the graph's DIRECTED edges as-is (the data pipeline already emits a
+ *     reverse edge wherever pedestrian travel is permitted; a blocked direction
+ *     must stay blocked). Adjacency is cached per graph object.
+ * 2.  Hard constraints (never relaxed): blocked edges; stairs and known
+ *     wheelchair=no segments when avoidStairs is on.
+ * 3.  Dijkstra with pure physical distance → **shortest feasible route** and
+ *     the detour ceiling  shortest × (1 + maxDetourPercent / 100).
+ * 4.  Dijkstra with several weight profiles (scaled slope sensitivity,
+ *     unknown-slope and surface variations) → candidate pool, deduplicated.
+ * 5.  Every candidate is re-scored with the USER'S ORIGINAL preference cost,
+ *     regardless of the profile that discovered it. The cheapest candidate
+ *     within the detour ceiling is recommended (ties → shorter, then id order).
  *
- * NOTE: This multi-profile heuristic does NOT guarantee a globally optimal
- * distance-constrained route.  It is a practical approximation that works
- * well for typical campus graphs.
+ * NOTE: This multi-profile heuristic does NOT guarantee the globally optimal
+ * distance-constrained route. If no cheaper candidate fits the detour budget,
+ * the shortest feasible route is also the recommended route.
+ *
+ * Slope factors (2/4/8) are relative UBC routing costs, not gradients.
+ * Unknown slope (null) is never treated as verified flat: with penalizeUnknown
+ * it carries an explicit uncertainty penalty that scales with slopeSensitivity.
  */
 
 import type {
@@ -31,136 +36,114 @@ import type {
   RoutingResult,
 } from './types';
 import { MinPriorityQueue } from './priority-queue';
-import { buildRouteResult, accessibilityScore } from './route-stats';
+import { buildRouteResult, PAVED_SURFACES } from './route-stats';
 
-// ── Default surface-penalty multipliers ─────────────────────
+// ── Cost constants ──────────────────────────────────────────
 
-const PAVED_PENALTY = 1.0;
 const UNPAVED_PENALTY = 1.3;
 const UNKNOWN_SURFACE_PENALTY = 1.15;
+
+/**
+ * Extra cost per metre of unknown slope, per unit slopeSensitivity, when
+ * penalizeUnknown is on. 0.25 sits below the mildest known class (factor 2 →
+ * +1.0 per unit sensitivity): an uncertainty penalty, not a slope estimate.
+ */
+export const UNKNOWN_SLOPE_EXCESS = 0.25;
 
 /** Surface-type → cost multiplier. */
 function surfacePenalty(surface: string | null, preferPaved: boolean): number {
   if (!preferPaved) return 1.0;
   if (surface === null) return UNKNOWN_SURFACE_PENALTY;
-
-  const PAVED_SURFACES = new Set([
-    'paved', 'asphalt', 'concrete', 'paving_stones', 'sett',
-  ]);
-  if (PAVED_SURFACES.has(surface)) return PAVED_PENALTY;
-  return UNPAVED_PENALTY;
+  return PAVED_SURFACES.has(surface) ? 1.0 : UNPAVED_PENALTY;
 }
 
-/** Default unknown-slope penalty multiplier. */
-const DEFAULT_UNKNOWN_SLOPE_PENALTY = 1.4;
+const clamp01 = (x: number) => (Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0);
 
 // ── Internal types ──────────────────────────────────────────
 
-interface AdjacencyEntry {
-  edge: GraphEdge;
-  targetNodeId: string;
+type AdjacencyList = Map<string, GraphEdge[]>;
+
+interface GraphCache {
+  nodeMap: Map<string, GraphNode>;
+  adj: AdjacencyList;
 }
 
-type AdjacencyList = Map<string, AdjacencyEntry[]>;
-
 interface DijkstraResult {
-  dist: Map<string, number>;
-  prev: Map<string, string | null>;
-  prevEdge: Map<string, GraphEdge | null>;
+  prevEdge: Map<string, GraphEdge>;
   reached: boolean;
 }
 
-type EdgeCostFn = (edge: GraphEdge, prefs: RoutingPreferences) => number;
+type EdgeCostFn = (edge: GraphEdge) => number;
 
-// ── Adjacency list ──────────────────────────────────────────
+// ── Graph cache (adjacency is preference-independent) ───────
 
-function buildAdjacencyList(edges: GraphEdge[]): AdjacencyList {
-  const adj: AdjacencyList = new Map();
+const graphCache = new WeakMap<CampusGraph, GraphCache>();
 
-  const addEntry = (from: string, to: string, edge: GraphEdge) => {
-    let list = adj.get(from);
-    if (!list) {
-      list = [];
-      adj.set(from, list);
+function getGraphCache(graph: CampusGraph): GraphCache {
+  let cached = graphCache.get(graph);
+  if (!cached) {
+    const nodeMap = new Map<string, GraphNode>();
+    for (const node of graph.nodes) nodeMap.set(node.id, node);
+    const adj: AdjacencyList = new Map();
+    for (const edge of graph.edges) {
+      const list = adj.get(edge.from);
+      if (list) list.push(edge);
+      else adj.set(edge.from, [edge]);
     }
-    list.push({ edge, targetNodeId: to });
-  };
-
-  for (const edge of edges) {
-    addEntry(edge.from, edge.to, edge);
-    // All pedestrian edges are bidirectional by default
-    addEntry(edge.to, edge.from, edge);
+    cached = { nodeMap, adj };
+    graphCache.set(graph, cached);
   }
-
-  return adj;
+  return cached;
 }
 
 // ── Hard-constraint filter ──────────────────────────────────
 
 /**
- * Returns `true` when the edge satisfies every hard accessibility
- * constraint imposed by the user's preferences.
+ * `true` when the edge satisfies every hard accessibility constraint.
+ * Checked at query time, so toggling `edge.blocked` (blocked-path simulation)
+ * takes effect immediately without rebuilding the cache.
  */
-function isEdgePassable(edge: GraphEdge, prefs: RoutingPreferences): boolean {
+export function isEdgePassable(edge: GraphEdge, prefs: RoutingPreferences): boolean {
   if (edge.blocked) return false;
   if (prefs.avoidStairs && edge.stairs) return false;
-  // Wheelchair=no is a hard block when avoiding stairs (implies inaccessible)
+  // RoutingPreferences has no separate wheelchair flag; avoidStairs is the
+  // step-free profile, so known wheelchair=no segments are excluded with it.
   if (prefs.avoidStairs && edge.wheelchair === 'no') return false;
   return true;
 }
 
-// ── Edge cost functions ─────────────────────────────────────
-
-/** Pure physical distance – used for the shortest-feasible baseline. */
-const pureDistanceCost: EdgeCostFn = (edge) => edge.distance;
+// ── Edge cost ───────────────────────────────────────────────
 
 /**
- * Accessibility-weighted cost incorporating slope, surface and
- * unknown-data penalties.
- *
- * Known slope:   distance × (1 + slopeSensitivity × (slopeFactor − 1))
- * Unknown slope: distance × unknownSlopePenalty
+ * Preference cost of one edge.
+ *   Known slope:   distance × (1 + s × (slopeFactor − 1))
+ *   Unknown slope: distance × (1 + s × UNKNOWN_SLOPE_EXCESS × unknownScale)   [only if penalizeUnknown]
+ *   × surface multiplier when preferPaved.
+ * `s` defaults to the user's (clamped) sensitivity; overrides are only used
+ * to DISCOVER candidates, never to rank them.
  */
-function weightedCost(
+export function edgeCost(
   edge: GraphEdge,
   prefs: RoutingPreferences,
-  slopeSensOverride?: number,
-  unknownPenaltyOverride?: number,
+  sensitivityOverride?: number,
+  unknownScale = 1,
   preferPavedOverride?: boolean,
 ): number {
-  const sensitivity = slopeSensOverride ?? prefs.slopeSensitivity;
-  const unknownPenalty = unknownPenaltyOverride ??
-    (prefs.penalizeUnknown ? DEFAULT_UNKNOWN_SLOPE_PENALTY : 1.0);
-  const usePaved = preferPavedOverride ?? prefs.preferPaved;
-
+  const s = sensitivityOverride ?? clamp01(prefs.slopeSensitivity);
   let cost: number;
-
-  // Slope component
   if (edge.slopeFactor !== null) {
-    const multiplier = Math.max(
-      0.1,
-      1 + sensitivity * (edge.slopeFactor - 1),
-    );
-    cost = edge.distance * multiplier;
+    cost = edge.distance * Math.max(1, 1 + s * (edge.slopeFactor - 1));
   } else {
-    // Unknown slope → apply penalty
-    cost = edge.distance * Math.max(1, unknownPenalty);
+    cost = edge.distance * (prefs.penalizeUnknown ? 1 + s * UNKNOWN_SLOPE_EXCESS * unknownScale : 1);
   }
-
-  // Surface penalty
-  cost *= surfacePenalty(edge.surface, usePaved);
-
-  return cost;
+  return cost * surfacePenalty(edge.surface, preferPavedOverride ?? prefs.preferPaved);
 }
 
-/** Build a closure that captures the override parameters. */
-function makeWeightedCostFn(
-  slopeSensOverride?: number,
-  unknownPenaltyOverride?: number,
-  preferPavedOverride?: boolean,
-): EdgeCostFn {
-  return (edge, prefs) =>
-    weightedCost(edge, prefs, slopeSensOverride, unknownPenaltyOverride, preferPavedOverride);
+/** Total preference cost of a route under the user's original preferences. */
+export function routeCost(edges: GraphEdge[], prefs: RoutingPreferences): number {
+  let c = 0;
+  for (const e of edges) c += edgeCost(e, prefs);
+  return c;
 }
 
 // ── Dijkstra's algorithm ────────────────────────────────────
@@ -173,108 +156,67 @@ function dijkstra(
   costFn: EdgeCostFn,
 ): DijkstraResult {
   const dist = new Map<string, number>();
-  const prev = new Map<string, string | null>();
-  const prevEdge = new Map<string, GraphEdge | null>();
+  const prevEdge = new Map<string, GraphEdge>();
   const visited = new Set<string>();
   const pq = new MinPriorityQueue<string>();
 
   dist.set(startId, 0);
-  prev.set(startId, null);
-  prevEdge.set(startId, null);
   pq.insert(startId, 0);
 
   while (!pq.isEmpty) {
     const { value: u, priority: d } = pq.extractMin()!;
-
-    // Lazy deletion: skip if already finalised
-    if (visited.has(u)) continue;
+    if (visited.has(u)) continue; // lazy deletion
     visited.add(u);
-
-    // Early exit
-    if (u === endId) {
-      return { dist, prev, prevEdge, reached: true };
-    }
+    if (u === endId) return { prevEdge, reached: true };
 
     const neighbours = adj.get(u);
     if (!neighbours) continue;
-
-    for (const { edge, targetNodeId: v } of neighbours) {
-      if (visited.has(v)) continue;
-      if (!isEdgePassable(edge, prefs)) continue;
-
-      const edgeCost = costFn(edge, prefs);
-      const newDist = d + edgeCost;
-
-      if (!dist.has(v) || newDist < dist.get(v)!) {
+    for (const edge of neighbours) {
+      const v = edge.to;
+      if (visited.has(v) || !isEdgePassable(edge, prefs)) continue;
+      const newDist = d + costFn(edge);
+      const old = dist.get(v);
+      if (old === undefined || newDist < old) {
         dist.set(v, newDist);
-        prev.set(v, u);
         prevEdge.set(v, edge);
         pq.insert(v, newDist);
       }
     }
   }
-
-  return { dist, prev, prevEdge, reached: false };
+  return { prevEdge, reached: false };
 }
 
 // ── Path reconstruction ─────────────────────────────────────
 
-function reconstructPath(
-  result: DijkstraResult,
-  endId: string,
-): { nodeIds: string[]; edges: GraphEdge[] } {
-  const nodeIds: string[] = [];
+function reconstructPath(result: DijkstraResult, startId: string, endId: string): { nodeIds: string[]; edges: GraphEdge[] } {
   const edges: GraphEdge[] = [];
-
-  let current: string | null = endId;
-  while (current !== null) {
-    nodeIds.unshift(current);
-    const edge = result.prevEdge.get(current) ?? null;
-    if (edge) edges.unshift(edge);
-    current = result.prev.get(current) ?? null;
+  let current = endId;
+  while (current !== startId) {
+    const edge = result.prevEdge.get(current)!;
+    edges.push(edge);
+    current = edge.from;
   }
-
-  return { nodeIds, edges };
-}
-
-// ── Deduplication ───────────────────────────────────────────
-
-function routeFingerprint(nodeIds: string[]): string {
-  return nodeIds.join('\u2192');
+  edges.reverse();
+  return { nodeIds: [startId, ...edges.map((e) => e.to)], edges };
 }
 
 // ── Weight-profile generator ────────────────────────────────
 
-interface WeightProfile {
-  costFn: EdgeCostFn;
-}
-
 /**
- * Create several cost-function variations to explore different
- * trade-offs during candidate generation.
+ * Cost-function variations used only to DISCOVER candidate routes.
+ * Includes absolute slope weights so alternatives are found even when the
+ * user's sensitivity is low; ranking always uses the user's own cost.
  */
-function generateWeightProfiles(prefs: RoutingPreferences): WeightProfile[] {
-  const s = prefs.slopeSensitivity;
-  const unknownBase = prefs.penalizeUnknown ? DEFAULT_UNKNOWN_SLOPE_PENALTY : 1.0;
-
-  return [
-    // 0 – User's exact preferences
-    { costFn: makeWeightedCostFn() },
-    // 1 – Quarter slope sensitivity
-    { costFn: makeWeightedCostFn(s * 0.25) },
-    // 2 – Half slope sensitivity
-    { costFn: makeWeightedCostFn(s * 0.5) },
-    // 3 – Double slope sensitivity
-    { costFn: makeWeightedCostFn(s * 2) },
-    // 4 – Triple slope sensitivity
-    { costFn: makeWeightedCostFn(s * 3) },
-    // 5 – Zero slope sensitivity (surface-only)
-    { costFn: makeWeightedCostFn(0) },
-    // 6 – Higher unknown-slope penalty
-    { costFn: makeWeightedCostFn(undefined, unknownBase * 2) },
-    // 7 – Always prefer paved
-    { costFn: makeWeightedCostFn(undefined, undefined, true) },
-  ];
+function generateWeightProfiles(prefs: RoutingPreferences): EdgeCostFn[] {
+  const s = clamp01(prefs.slopeSensitivity);
+  const slopeWeights = [s, s * 0.25, s * 0.5, s * 2, s * 4, s * 8, 0.5, 1, 2];
+  const profiles: EdgeCostFn[] = slopeWeights.map((w) => (e: GraphEdge) => edgeCost(e, prefs, w));
+  profiles.push(
+    (e) => edgeCost(e, prefs, undefined, 3), // stronger unknown-slope aversion
+    (e) => edgeCost(e, prefs, undefined, 0), // ignore unknown-slope penalty
+    (e) => edgeCost(e, prefs, undefined, 1, true), // always prefer paved
+  );
+  return profiles;
 }
 
 // ── Public API ──────────────────────────────────────────────
@@ -282,27 +224,32 @@ function generateWeightProfiles(prefs: RoutingPreferences): WeightProfile[] {
 /**
  * Calculate accessibility-aware pedestrian routes between two campus nodes.
  *
- * Returns the shortest feasible route, the best recommended route,
- * and any viable alternatives — all within the caller's detour budget.
+ * Returns the shortest feasible route, the recommended route (lowest
+ * preference cost within the detour budget; may equal the shortest), and up
+ * to `MAX_ALTERNATIVES` other distinct candidates within the budget, cheapest
+ * first. `alternatives` never repeats `shortest` or `recommended`.
+ * Returns all-null/empty when either endpoint is unknown or no route satisfies
+ * the hard constraints.
  */
+export const MAX_ALTERNATIVES = 3;
+
 export function calculateRoutes(
   graph: CampusGraph,
   startId: string,
   endId: string,
   preferences: RoutingPreferences,
 ): RoutingResult {
-  // ── 1. Normalise graph ────────────────────────────────────
-  const nodeMap = new Map<string, GraphNode>();
-  for (const node of graph.nodes) {
-    nodeMap.set(node.id, node);
-  }
+  const { nodeMap, adj } = getGraphCache(graph);
+  const prefs: RoutingPreferences = {
+    ...preferences,
+    slopeSensitivity: clamp01(preferences.slopeSensitivity),
+    maxDetourPercent: Math.max(0, Number.isFinite(preferences.maxDetourPercent) ? preferences.maxDetourPercent : 0),
+  };
 
-  // Validate endpoints
   if (!nodeMap.has(startId) || !nodeMap.has(endId)) {
     return { shortest: null, recommended: null, alternatives: [] };
   }
 
-  // Trivial: same start and end
   if (startId === endId) {
     const node = nodeMap.get(startId)!;
     const trivial: RouteResult = {
@@ -320,73 +267,40 @@ export function calculateRoutes(
     return { shortest: trivial, recommended: trivial, alternatives: [] };
   }
 
-  // ── 2. Build adjacency list ───────────────────────────────
-  const adj = buildAdjacencyList(graph.edges);
-
-  // ── 3. Shortest feasible route (pure distance) ────────────
-  const shortestResult = dijkstra(
-    adj, startId, endId, preferences, pureDistanceCost,
-  );
-
+  // ── Shortest feasible route (pure distance) ───────────────
+  const shortestResult = dijkstra(adj, startId, endId, prefs, (e) => e.distance);
   if (!shortestResult.reached) {
     return { shortest: null, recommended: null, alternatives: [] };
   }
+  const shortestPath = reconstructPath(shortestResult, startId, endId);
+  const shortestRoute = buildRouteResult(shortestPath.nodeIds, shortestPath.edges, nodeMap, routeCost(shortestPath.edges, prefs));
+  const maxAllowedDistance = shortestRoute.distance * (1 + prefs.maxDetourPercent / 100);
 
-  const shortestPath = reconstructPath(shortestResult, endId);
-  const shortestRoute = buildRouteResult(
-    shortestPath.nodeIds,
-    shortestPath.edges,
-    nodeMap,
-    shortestResult.dist.get(endId)!,
-  );
-
-  const maxAllowedDistance =
-    shortestRoute.distance * (1 + preferences.maxDetourPercent / 100);
-
-  // ── 4. Generate candidates ────────────────────────────────
-  const candidates = new Map<string, { route: RouteResult; score: number }>();
-  const shortestFP = routeFingerprint(shortestPath.nodeIds);
-  candidates.set(shortestFP, {
-    route: shortestRoute,
-    score: accessibilityScore(shortestRoute),
-  });
-
-  const profiles = generateWeightProfiles(preferences);
-  for (const { costFn } of profiles) {
-    const result = dijkstra(adj, startId, endId, preferences, costFn);
+  // ── Candidates, ranked by the user's original preference cost ──
+  const fingerprint = (r: RouteResult) => r.edgeIds.join('|');
+  const candidates = new Map<string, RouteResult>([[fingerprint(shortestRoute), shortestRoute]]);
+  for (const costFn of generateWeightProfiles(prefs)) {
+    const result = dijkstra(adj, startId, endId, prefs, costFn);
     if (!result.reached) continue;
-
-    const path = reconstructPath(result, endId);
-    const fp = routeFingerprint(path.nodeIds);
-
+    const path = reconstructPath(result, startId, endId);
+    const fp = path.edges.map((e) => e.id).join('|');
     if (candidates.has(fp)) continue;
-
-    const route = buildRouteResult(
-      path.nodeIds, path.edges, nodeMap, result.dist.get(endId)!,
-    );
-
-    // Enforce detour limit
-    if (route.distance <= maxAllowedDistance) {
-      candidates.set(fp, { route, score: accessibilityScore(route) });
-    }
+    const route = buildRouteResult(path.nodeIds, path.edges, nodeMap, routeCost(path.edges, prefs));
+    if (route.distance <= maxAllowedDistance + 1e-6) candidates.set(fp, route);
   }
 
-  // ── 5. Rank and select ────────────────────────────────────
-  const allEntries = Array.from(candidates.values());
+  const ranked = Array.from(candidates.values()).sort(
+    (a, b) =>
+      a.weightedCost - b.weightedCost ||
+      a.distance - b.distance ||
+      (fingerprint(a) < fingerprint(b) ? -1 : 1),
+  );
+  // Recommend a different route only if it is genuinely cheaper for this user.
+  const best = ranked[0];
+  const recommended = best.weightedCost < shortestRoute.weightedCost - 1e-9 ? best : shortestRoute;
+  const alternatives = ranked
+    .filter((r) => r !== recommended && r !== shortestRoute)
+    .slice(0, MAX_ALTERNATIVES);
 
-  allEntries.sort((a, b) => {
-    // Primary: accessibility score (higher is better)
-    if (a.score !== b.score) return b.score - a.score;
-    // Secondary: shorter physical distance
-    return a.route.distance - b.route.distance;
-  });
-
-  const recommended = allEntries[0].route;
-  const alternatives = allEntries.slice(1).map((e) => e.route);
-
-  return {
-    shortest: shortestRoute,
-    recommended,
-    alternatives,
-  };
+  return { shortest: shortestRoute, recommended, alternatives };
 }
