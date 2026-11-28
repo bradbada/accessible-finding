@@ -1,5 +1,7 @@
 # AccessPath
 
+**Live Demo**: https://vc6jq3kg-3000.usw2.devtunnels.ms
+
 **Campus navigation, on your terms.**
 
 AccessPath is a walking-route planner for the UBC Vancouver campus that recommends routes based on how you move, not just on distance. You choose a start and a destination, tell AccessPath how much you care about slopes, whether you need to avoid stairs, and how much farther you are willing to walk, and it compares the shortest feasible route with a personalized recommendation and explains the trade-off in plain language.
